@@ -40,6 +40,7 @@ AUTOCAD_WINDOW_CLASSES = [
     "AutoCAD Main Window",
     "ACAD:Main",
     "AutoCADMainFrame",
+    "AfxMDIFrame",  # AutoCAD 2024+ main frame (e.g. AfxMDIFrame140u)
 ]
 
 # ========== Selection Set Modes ==========

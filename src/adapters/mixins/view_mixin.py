@@ -12,7 +12,7 @@ import re
 import win32gui
 import win32con
 from typing import TYPE_CHECKING, Dict
-from PIL import ImageGrab
+from PIL import Image, ImageGrab
 
 logger = logging.getLogger(__name__)
 
@@ -57,51 +57,71 @@ class ViewMixin:
         return user_input
 
     def _find_cad_window(self) -> int:
-        """Find CAD application window with strict matching.
+        """Find the main CAD application window handle.
 
-        Uses both window title and class name matching to avoid VBA and other windows.
-        Returns the handle of the main CAD window.
+        Asks the COM application for its ``HWND`` first, which is reliable across
+        AutoCAD releases whose window class names change (e.g. ``AfxMDIFrame140u``).
+        Falls back to enumerating windows by title and known window classes.
 
         Returns:
-            int: Window handle (HWND) of the CAD application, 0 if not found
+            int: Window handle (HWND) of the CAD application
 
         Raises:
-            Exception: If CAD window cannot be found
+            Exception: If no CAD window can be found
         """
+        # Preferred: the application knows its own main window handle
+        try:
+            hwnd = int(self._get_application("find_window").HWND)
+            if hwnd and win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd):
+                return hwnd
+        except Exception as e:
+            logger.debug(f"Could not read application HWND: {e}")
+
         from mcp_tools.constants import CAD_WINDOW_SEARCH_TERMS, AUTOCAD_WINDOW_CLASSES
 
-        search_term = CAD_WINDOW_SEARCH_TERMS.get(self.cad_type, "")
-        hwnd = 0
+        search_term = CAD_WINDOW_SEARCH_TERMS.get(self.cad_type, "").lower()
+        matches = []
 
-        def enum_windows_callback(h, result):
-            nonlocal hwnd
-            if hwnd or not win32gui.IsWindowVisible(h):
+        def enum_windows_callback(h, _result):
+            if not win32gui.IsWindowVisible(h):
+                return
+            title = win32gui.GetWindowText(h)
+            if not title or "VBA" in title:
+                return
+            if search_term and search_term not in title.lower():
                 return
 
-            title = win32gui.GetWindowText(h)
             class_name = win32gui.GetClassName(h)
-
-            # Matching: title contains search term AND class is a CAD window class
-            title_match = search_term.lower() in title.lower()
             class_match = any(p in class_name for p in AUTOCAD_WINDOW_CLASSES)
 
-            # Exclude VBA editor and other non-main windows
-            if title_match and class_match and "VBA" not in title:
-                hwnd = h
-                logger.debug(
-                    f"Found CAD window: title='{title}', class='{class_name}', hwnd={h}"
-                )
+            area = 0
+            try:
+                rect = win32gui.GetWindowRect(h)
+                area = max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
+            except Exception:
+                pass
+            # Rank by class match first, then by window area (main frame is biggest)
+            matches.append((1 if class_match else 0, area, h, title, class_name))
 
         win32gui.EnumWindows(enum_windows_callback, None)
 
-        if not hwnd:
+        if not matches:
             raise Exception(f"Could not find window for {self.cad_type}")
 
-        return hwnd
+        matches.sort(reverse=True)
+        best = matches[0]
+        logger.debug(
+            f"Found CAD window: title='{best[3]}', class='{best[4]}', hwnd={best[2]}"
+        )
+        return best[2]
 
     def get_screenshot(self) -> Dict[str, str]:
-        """
-        Capture a screenshot of the CAD application window.
+        """Capture a screenshot of the CAD application window.
+
+        Renders the window through PrintWindow, so the capture contains the
+        window content only (no overlapping windows) and works while the window
+        is partly obscured. Falls back to a screen grab if rendering is
+        unsupported by the driver.
 
         Returns:
             dict: Dictionary with 'path' and 'data' (base64)
@@ -112,32 +132,32 @@ class ViewMixin:
         try:
             self._validate_connection()
 
-            # Find the CAD window using strict matching
+            # Find the CAD window handle
             hwnd = self._find_cad_window()
 
-            # Bring to front (optional, but good for clean screenshot)
-            # Handle minimized state
+            # Restore/focus so the frame is painted
             if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-
+                time.sleep(0.3)
             try:
                 win32gui.SetForegroundWindow(hwnd)
+                time.sleep(0.3)
             except Exception as e:
                 logger.warning(f"Could not bring window to front: {e}")
-
-            # Get window bounds
-            rect = win32gui.GetWindowRect(hwnd)
-            x, y, w, h = rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]
-            logger.debug(f"Capturing screenshot for HWND {hwnd} at {x},{y} {w}x{h}")
-
-            # Capture
-            image = ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True)
 
             # Prepare filename and resolve path using centralized utility
             filename = f"cad_screenshot_{os.getpid()}.png"
             filepath = self.resolve_export_path(filename, "images")
 
-            image.save(filepath, "PNG")
+            rect = win32gui.GetWindowRect(hwnd)
+            x, y, w, h = rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]
+            logger.debug(f"Capturing screenshot for HWND {hwnd} at {x},{y} {w}x{h}")
+
+            captured = self._capture_window_image(hwnd, filepath)
+            if not captured:
+                logger.debug("PrintWindow capture unavailable, using screen grab")
+                image = ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True)
+                image.save(filepath, "PNG")
 
             # Convert to base64
             with open(filepath, "rb") as image_file:
@@ -151,14 +171,64 @@ class ViewMixin:
             logger.error(f"Screenshot failed: {e}")
             raise Exception(f"Failed to capture screenshot: {e}")
 
-    def export_view(self) -> Dict[str, str]:
-        """Export current view using internal PNGOUT command.
+    def _capture_window_image(self, hwnd: int, filepath: str) -> bool:
+        """Render a window into a PNG file using PrintWindow.
 
-        This method uses ZWCAD's built-in PNGOUT command to export the drawing
-        view to a PNG file. Unlike get_screenshot(), this method:
-        - Works even if the window is minimized or obscured
-        - Captures only the drawing content (no UI chrome)
-        - Uses the CAD application's internal rendering
+        Args:
+            hwnd: Window handle to render
+            filepath: Destination PNG path
+
+        Returns:
+            bool: True when the window content was rendered, False otherwise
+        """
+        try:
+            import ctypes
+            import win32ui
+
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            width, height = right - left, bottom - top
+            if width <= 0 or height <= 0:
+                return False
+
+            hwnd_dc = win32gui.GetWindowDC(hwnd)
+            src_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+            mem_dc = src_dc.CreateCompatibleDC()
+            bitmap = win32ui.CreateBitmap()
+            bitmap.CreateCompatibleBitmap(src_dc, width, height)
+            mem_dc.SelectObject(bitmap)
+
+            # PW_RENDERFULLCONTENT (2) is required for DirectComposition windows
+            rendered = ctypes.windll.user32.PrintWindow(hwnd, mem_dc.GetSafeHdc(), 2)
+
+            bmp_path = f"{filepath}.bmp"
+            bitmap.SaveBitmapFile(mem_dc, bmp_path)
+
+            mem_dc.DeleteDC()
+            src_dc.DeleteDC()
+            win32gui.ReleaseDC(hwnd, hwnd_dc)
+            win32gui.DeleteObject(bitmap.GetHandle())
+
+            if not rendered:
+                if os.path.exists(bmp_path):
+                    os.remove(bmp_path)
+                return False
+
+            with Image.open(bmp_path) as img:
+                img.convert("RGB").save(filepath, "PNG")
+            os.remove(bmp_path)
+            return True
+        except Exception as e:
+            logger.warning(f"PrintWindow capture failed: {e}")
+            return False
+
+    def export_view(self) -> Dict[str, str]:
+        """Export the current view of the drawing to an image.
+
+        Plots the active layout through AutoCAD's plotting pipeline, so it works
+        even when the window is minimized or obscured and captures only the
+        drawing content (no UI chrome).
+
+        Falls back to a window screenshot if plotting is unavailable.
 
         Returns:
             Dictionary with 'path' and 'data' (base64 encoded image)
@@ -170,71 +240,77 @@ class ViewMixin:
             self._validate_connection()
             document = self._get_document("export_view")
 
-            # Prepare filename and resolve path using centralized utility
             filename = f"cad_export_{os.getpid()}.png"
             filepath = self.resolve_export_path(filename, "images")
 
-            # Ensure path uses backslashes for CAD command and is absolute
-            filepath_cad = filepath.replace("/", "\\")
+            logger.debug(f"Exporting view to {filepath}")
 
-            logger.debug(f"Exporting view to {filepath_cad}")
-
-            # Find the CAD window for focusing (with error handling for headless mode)
             try:
-                hwnd = self._find_cad_window()
-                try:
-                    if win32gui.IsIconic(hwnd):
-                        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-                    win32gui.SetForegroundWindow(hwnd)
-                    time.sleep(0.5)
-                except Exception as e:
-                    logger.warning(f"Could not focus window for export: {e}")
+                self._plot_view_to_image(document, filepath)
+                if not os.path.exists(filepath):
+                    raise RuntimeError(f"plot produced no file at {filepath}")
             except Exception as e:
-                logger.debug(f"Could not find CAD window for focusing: {e}")
-
-            # Use ESC ESC to clear any pending commands
-            document.SendCommand("\x1b\x1b")
-            time.sleep(0.1)
-
-            # Disable file dialog
-            document.SendCommand("FILEDIA 0\n")
-            time.sleep(0.1)
-
-            # Execute PNGOUT command with file path
-            # Sequence: command, path, selection (all), finish selection
-            safe_path = self._sanitize_command_input(filepath_cad)
-            document.SendCommand(f"_PNGOUT\n{safe_path}\n_ALL\n\n")
-
-            # Wait briefly for file to be written
-            time.sleep(1.5)  # Increased wait for render
-
-            # Re-enable file dialog
-            document.SendCommand("FILEDIA 1\n")
-
-            # Verify file was created
-            if not os.path.exists(filepath):
-                # Try fallback: maybe it didn't like _ALL, try just \n\n
-                logger.debug(
-                    "PNGOUT with _ALL failed, trying with default selection..."
+                logger.warning(
+                    f"Plot-based view export failed ({e}); falling back to screenshot"
                 )
-                safe_path_fallback = self._sanitize_command_input(filepath_cad)
-                document.SendCommand(f"_PNGOUT\n{safe_path_fallback}\n\n")
-                time.sleep(1.5)
+                return self.get_screenshot()
 
-            if not os.path.exists(filepath):
-                raise Exception(f"Export file was not created at {filepath}")
-
-            # Convert to base64
             with open(filepath, "rb") as image_file:
                 encoded_string = base64.b64encode(image_file.read()).decode("utf-8")
 
             logger.info(f"View exported to {filepath}")
-
             return {"path": filepath, "data": encoded_string}
 
         except Exception as e:
             logger.error(f"Export view failed: {e}")
             raise Exception(f"Failed to export view: {e}")
+
+    # Raster plotters tried in order when rendering the view to an image
+    _VIEW_PLOTTERS = ("PublishToWeb PNG.pc3", "PublishToWeb JPG.pc3")
+
+    def _plot_view_to_image(self, document, filepath):
+        """Plot the active layout to an image file using a raster plotter."""
+        layout = document.ActiveLayout
+
+        previous_config = ""
+        try:
+            previous_config = layout.ConfigName
+        except Exception:
+            pass
+
+        plotter = None
+        for name in self._VIEW_PLOTTERS:
+            try:
+                layout.ConfigName = name
+                plotter = name
+                break
+            except Exception:
+                continue
+        if plotter is None:
+            raise RuntimeError("No raster plotter (.pc3) configuration available")
+
+        try:
+            layout.PlotType = 1  # acExtents
+            layout.CenterPlot = True
+            layout.PlotWithPlotStyles = True
+        except Exception as e:
+            logger.debug(f"Plot property warning: {e}")
+
+        try:
+            document.SetVariable("BACKGROUNDPLOT", 0)
+        except Exception as e:
+            logger.debug(f"BACKGROUNDPLOT warning: {e}")
+
+        try:
+            document.Plot.PlotToFile(filepath, plotter)
+        finally:
+            if previous_config:
+                try:
+                    layout.ConfigName = previous_config
+                except Exception:
+                    pass
+
+        logger.debug(f"Plotted view to {filepath} using {plotter}")
 
     def zoom_extents(self) -> bool:
         """Zoom the active viewport to fit all drawing entities via COM.

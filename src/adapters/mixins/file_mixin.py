@@ -70,26 +70,82 @@ class FileMixin:
                     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                     save_filename = f"drawing_{timestamp}.{format}"
 
+            fmt = (format or "dwg").lower().lstrip(".")
+            if fmt not in ("dwg", "dxf", "pdf"):
+                raise ValueError(f"Unsupported save format: {format}")
+
             # ========== Ensure Correct File Extension ==========
-            # Only add extension if it's not already there
-            if not save_filename.lower().endswith(f".{format}"):
-                save_filename = f"{save_filename}.{format}"
+            # Replace an obviously wrong extension, otherwise append the right one
+            _p = Path(save_filename)
+            if _p.suffix.lower() != f".{fmt}":
+                if _p.suffix.lower() in (".dwg", ".dxf", ".pdf"):
+                    save_filename = _p.with_suffix(f".{fmt}").name
+                else:
+                    save_filename = f"{save_filename}.{fmt}"
 
             # ========== Resolve Final Path ==========
             if filepath and Path(filepath).is_absolute() and getattr(config.output, "allow_arbitrary_paths", False):
                 final_path = Path(filepath)
+                if final_path.suffix.lower() != f".{fmt}":
+                    final_path = final_path.with_suffix(f".{fmt}")
             else:
                 # Use centralized export path resolution for standard saves
                 final_path_str = self.resolve_export_path(save_filename, "drawings")
                 final_path = Path(final_path_str)
 
-            # Save the drawing
-            document.SaveAs(str(final_path))
-            logger.info(f"Saved drawing to {final_path}")
+            # ========== Save in the requested format ==========
+            # AutoCAD's SaveAs defaults to native DWG unless a SaveAsType code is
+            # passed, so DXF needs an explicit code and PDF needs plotting.
+            if fmt == "pdf":
+                self._plot_to_pdf(document, str(final_path))
+            else:
+                self._save_with_format(document, str(final_path), fmt)
+            logger.info(f"Saved drawing to {final_path} ({fmt})")
             return True
         except Exception as e:
             logger.error(f"Failed to save drawing: {e}")
             return False
+
+    # AutoCAD ActiveX SaveAsType code: 65 = ac2018_dxf.
+    # DWG is saved without a code, i.e. AutoCAD's native format (acNative),
+    # because passing an explicit code for DWG is not portable across releases.
+    _SAVE_AS_TYPE = {"dxf": 65}
+
+    # Plotter configurations tried in order when exporting to PDF
+    _PDF_PLOTTERS = (
+        "DWG To PDF.pc3",
+        "AutoCAD PDF (General Documentation).pc3",
+        "AutoCAD PDF (High Quality Print).pc3",
+    )
+
+    def _save_with_format(self, document: Any, path: str, fmt: str) -> None:
+        """Save the document with an explicit SaveAsType so DXF stays DXF."""
+        if fmt == "dwg":
+            document.SaveAs(path)  # native DWG format of the running release
+        else:
+            document.SaveAs(path, self._SAVE_AS_TYPE[fmt])
+
+    def _plot_to_pdf(self, document: Any, path: str) -> None:
+        """Plot the active layout of the document to a PDF file."""
+        layout = document.ActiveLayout
+        plotter = None
+        for name in self._PDF_PLOTTERS:
+            try:
+                layout.ConfigName = name
+                plotter = name
+                break
+            except Exception:
+                continue
+        if plotter is None:
+            raise RuntimeError("No PDF plotter (.pc3) configuration available")
+        layout.PlotType = 1  # acExtents
+        try:
+            layout.CenterPlot = True
+            layout.PlotWithPlotStyles = True
+        except Exception:
+            pass
+        document.SetVariable("BACKGROUNDPLOT", 0)
+        document.Plot.PlotToFile(path, plotter)
 
     def open_drawing(self, filepath: str) -> bool:
         """Open a drawing file in the CAD application via COM.
