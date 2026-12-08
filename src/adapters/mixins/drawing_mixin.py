@@ -6,6 +6,7 @@ Handles all drawing operations (lines, circles, arcs, polylines, text, dimension
 
 import logging
 import math
+import os
 from typing import List, Optional, TYPE_CHECKING, Any
 
 from core import (
@@ -21,6 +22,19 @@ logger = logging.getLogger(__name__)
 
 class DrawingMixin:
     """Mixin for drawing operations."""
+
+    # AutoCAD's default "Standard" style points at txt.shx, an SHX stroke font with
+    # no CJK glyphs: Chinese strings then render as "????" in the drawing and in
+    # plotted PDF/PNG output. Text entities are therefore moved onto a TrueType
+    # style created here. The font path must be absolute, because assigning a bare
+    # file name raises AutoCAD's "file processor error".
+    _CJK_STYLE_NAME = "MCP_CJK"
+    _CJK_FONT_CANDIDATES = (
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simkai.ttf",
+    )
 
     if TYPE_CHECKING:
 
@@ -336,6 +350,71 @@ class DrawingMixin:
             f"Drew ellipse at {center}",
         )
 
+    def _ensure_cjk_text_style(self, document) -> Optional[str]:
+        """Create (once) or reuse a text style backed by a CJK TrueType font.
+
+        Args:
+            document: Active AutoCAD document.
+
+        Returns:
+            Style name to assign to text entities, or None when no CJK font is
+            installed and the default style has to be kept.
+        """
+        try:
+            styles = document.TextStyles
+        except Exception as e:
+            logger.debug(f"Text styles unavailable: {e}")
+            return None
+
+        try:
+            for index in range(styles.Count):
+                if styles.Item(index).Name == self._CJK_STYLE_NAME:
+                    return self._CJK_STYLE_NAME
+        except Exception as e:
+            logger.debug(f"Could not enumerate text styles: {e}")
+
+        font_file = next(
+            (path for path in self._CJK_FONT_CANDIDATES if os.path.exists(path)), None
+        )
+        if font_file is None:
+            logger.debug("No CJK TrueType font found; keeping the default text style")
+            return None
+
+        try:
+            style = styles.Add(self._CJK_STYLE_NAME)
+        except Exception:
+            try:
+                style = styles.Item(self._CJK_STYLE_NAME)
+            except Exception as e:
+                logger.debug(f"Could not create text style: {e}")
+                return None
+
+        try:
+            style.bigFontFile = ""
+        except Exception:
+            pass
+
+        try:
+            style.fontFile = font_file
+        except Exception as e:
+            logger.warning(f"Could not set CJK font ({font_file}): {e}")
+            return None
+
+        logger.debug(f"Using CJK text style '{self._CJK_STYLE_NAME}' with {font_file}")
+        return self._CJK_STYLE_NAME
+
+    def _apply_cjk_style(self, document, entity) -> None:
+        """Best-effort assignment of the CJK text style to a text-bearing entity."""
+        style_name = self._ensure_cjk_text_style(document)
+        if not style_name:
+            return
+        for prop in ("StyleName", "TextStyle", "TextStyleName"):
+            try:
+                setattr(entity, prop, style_name)
+                return
+            except Exception:
+                continue
+
     def draw_text(
         self,
         position: Coordinate,
@@ -367,6 +446,7 @@ class DrawingMixin:
 
         text_obj = document.ModelSpace.AddText(text, pos_array, height)
         text_obj.Rotation = self._to_radians(rotation)
+        self._apply_cjk_style(document, text_obj)
 
         return self._finalize_entity(
             text_obj,
@@ -490,6 +570,7 @@ class DrawingMixin:
 
         if text:
             dim.TextOverride = text
+            self._apply_cjk_style(document, dim)
 
         return self._finalize_entity(
             dim,
@@ -715,8 +796,14 @@ class DrawingMixin:
                 # ContentType: 2 = MText
                 set_prop(mleader, "ContentType", 2)
 
-                # Apply Arial Font formatting using MText codes
-                formatted_text = r"{\fArial|b0|i0|c0|p34;" + text + "}"
+                # Arial has no CJK glyphs, so Chinese labels must not be forced onto
+                # it; they go through the CJK text style instead.
+                has_cjk = any("\u4e00" <= char <= "\u9fff" for char in text)
+                if has_cjk:
+                    formatted_text = text
+                    self._apply_cjk_style(document, mleader)
+                else:
+                    formatted_text = r"{\fArial|b0|i0|c0|p34;" + text + "}"
                 set_prop(mleader, "TextString", formatted_text)
 
                 # Attempt to set text height if possible
@@ -862,6 +949,7 @@ class DrawingMixin:
                 row_height,
                 col_width,
             )
+            self._apply_cjk_style(document, table)
 
             # Set title if provided (Row 0)
             if title:
@@ -890,6 +978,22 @@ class DrawingMixin:
                                     table.SetText(row_idx, col_idx, str(cell_value))
                                 except Exception as e:
                                     logger.warning(f"Failed to set table cell at row {row_idx}, col {col_idx}: {e}")
+
+            # Cell text needs the CJK style as well, and AutoCAD's default cell
+            # height leaves text microscopic next to a millimetre-scale drawing.
+            style_name = self._ensure_cjk_text_style(document)
+            cell_height = row_height * 0.35
+            for row_idx in range(num_rows):
+                for col_idx in range(num_cols):
+                    if style_name:
+                        try:
+                            table.SetCellTextStyle(row_idx, col_idx, style_name)
+                        except Exception:
+                            pass
+                    try:
+                        table.SetCellTextHeight(row_idx, col_idx, cell_height)
+                    except Exception:
+                        pass
 
             try:
                 table.Update()
