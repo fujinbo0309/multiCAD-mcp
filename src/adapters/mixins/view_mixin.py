@@ -268,6 +268,47 @@ class ViewMixin:
     # Raster plotters tried in order when rendering the view to an image
     _VIEW_PLOTTERS = ("PublishToWeb PNG.pc3", "PublishToWeb JPG.pc3")
 
+    @staticmethod
+    def _drawing_aspect(document) -> float | None:
+        """Return width/height ratio of the drawing extents, or None if unknown."""
+        try:
+            ext_min = document.GetVariable("EXTMIN")
+            ext_max = document.GetVariable("EXTMAX")
+            width = float(ext_max[0]) - float(ext_min[0])
+            height = float(ext_max[1]) - float(ext_min[1])
+            if width <= 0 or height <= 0:
+                return None
+            return width / height
+        except Exception as e:
+            logger.debug(f"Could not read drawing extents: {e}")
+            return None
+
+    @staticmethod
+    def _ensure_image_orientation(filepath: str, aspect: float | None) -> None:
+        """Rotate the plotted raster when it disagrees with the drawing orientation.
+
+        Raster plotters such as ``PublishToWeb PNG.pc3`` default to portrait
+        media, so a landscape sheet can come out rotated 90 degrees. When the
+        explicit plot rotation below is honoured this never triggers; it is a
+        safety net so callers always receive an image matching the sheet.
+        """
+        if not aspect:
+            return
+        try:
+            with Image.open(filepath) as img:
+                width, height = img.size
+                landscape = aspect >= 1.0
+                if (width >= height) == landscape:
+                    return
+                logger.debug(
+                    f"Rotating exported image {width}x{height} to match aspect {aspect:.2f}"
+                )
+                img.transpose(Image.ROTATE_90 if landscape else Image.ROTATE_270).save(
+                    filepath, "PNG"
+                )
+        except Exception as e:
+            logger.warning(f"Could not normalise exported image orientation: {e}")
+
     def _plot_view_to_image(self, document, filepath):
         """Plot the active layout to an image file using a raster plotter."""
         layout = document.ActiveLayout
@@ -277,6 +318,14 @@ class ViewMixin:
             previous_config = layout.ConfigName
         except Exception:
             pass
+
+        previous_rotation = None
+        try:
+            previous_rotation = layout.PlotRotation
+        except Exception:
+            pass
+
+        aspect = self._drawing_aspect(document)
 
         plotter = None
         for name in self._VIEW_PLOTTERS:
@@ -296,6 +345,14 @@ class ViewMixin:
         except Exception as e:
             logger.debug(f"Plot property warning: {e}")
 
+        # Portrait media would make AutoCAD rotate a landscape sheet by 90 degrees,
+        # so the plot rotation is set explicitly from the drawing orientation.
+        if aspect is not None:
+            try:
+                layout.PlotRotation = 0 if aspect >= 1.0 else 1
+            except Exception as e:
+                logger.debug(f"Plot rotation warning: {e}")
+
         try:
             document.SetVariable("BACKGROUNDPLOT", 0)
         except Exception as e:
@@ -304,11 +361,15 @@ class ViewMixin:
         try:
             document.Plot.PlotToFile(filepath, plotter)
         finally:
-            if previous_config:
-                try:
+            try:
+                if previous_rotation is not None:
+                    layout.PlotRotation = previous_rotation
+                if previous_config:
                     layout.ConfigName = previous_config
-                except Exception:
-                    pass
+            except Exception:
+                pass
+
+        self._ensure_image_orientation(filepath, aspect)
 
         logger.debug(f"Plotted view to {filepath} using {plotter}")
 
